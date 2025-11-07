@@ -8,7 +8,7 @@ from lifetimes import BetaGeoFitter, GammaGammaFitter
 from lifetimes.utils import summary_data_from_transaction_data
 from mlxtend.frequent_patterns import apriori, association_rules
 import warnings
-import io # Veri gömmek için eklendi
+import io 
 
 # =========================
 # 0) Streamlit Ayarları
@@ -26,11 +26,13 @@ st.sidebar.info(
     "Sol menüden kendi .csv dosyalarınızı yükleyerek analizi dinamik olarak güncelleyebilirsiniz.\n\n"
     "Beklenen şemalar:\n"
     "• İşlem verisi: Musteri_ID, Islem_ID, Islem_Tarihi (YYYY-MM-DD), Islem_Tutari\n"
-    "• Sepet verisi: Islem_ID, Urun_Adi"
+    "• Sepet verisi: Islem_ID, Urun_Adi\n"
+    "• Katalog: Urun_Adi, Fiyat, Kategori"
 )
 
-uploaded_trans_file = st.sidebar.file_uploader("1) Müşteri Alışveriş Kayıtları (Dinamik)", type="csv")
-uploaded_basket_file = st.sidebar.file_uploader("2) Fiş İçerikleri (Sepet) (Dinamik)", type="csv")
+uploaded_trans_file = st.sidebar.file_uploader("1) Müşteri Alışveriş Kayıtları", type="csv")
+uploaded_basket_file = st.sidebar.file_uploader("2) Fiş İçerikleri (Sepet)", type="csv")
+uploaded_catalog_file = st.sidebar.file_uploader("3) Ürün Fiyat Kataloğu", type="csv") 
 
 # =======================================================
 # 2) Demo Veri Üretici (Yükleme yoksa otomatik kullanılır)
@@ -38,7 +40,9 @@ uploaded_basket_file = st.sidebar.file_uploader("2) Fiş İçerikleri (Sepet) (D
 @st.cache_data
 def build_demo_data(seed: int = 42):
     """
-    Gömülü demo verisi üretir
+    Gömülü, "ideal" PoC verisi üretir.
+    - 20 müşteri (M001..M020)
+    - HER MÜŞTERİ İÇİN 4–12 ARASI İŞLEM (LTV=0 sorununu çözer)
     """
     rng = np.random.default_rng(seed)
     customers = [f"M{str(i).zfill(3)}" for i in range(1, 21)]
@@ -75,55 +79,78 @@ def build_demo_data(seed: int = 42):
     df_trans["Islem_Tarihi"] = pd.to_datetime(df_trans["Islem_Tarihi"])
     df_trans["Islem_Tutari"] = pd.to_numeric(df_trans["Islem_Tutari"])
     snapshot_date = df_trans["Islem_Tarihi"].max() + pd.Timedelta(days=1)
-    return df_trans, df_basket, snapshot_date
+
+    # Gömülü Ürün Kataloğu
+    catalog_data = [
+        ["Motorin", 0, "Yakıt"], ["Benzin", 0, "Yakıt"], ["LPG", 0, "Yakıt"],
+        ["Kahve", 80, "Market"], ["Sandviç", 120, "Market"], ["Su", 25, "Market"],
+        ["Cips", 50, "Market"], ["Araç Kokusu", 90, "Market"],
+        ["Cam Suyu", 180, "Aksesuar"], ["Araç Yıkama", 250, "Hizmet"]
+    ]
+    df_catalog = pd.DataFrame(catalog_data, columns=["Urun_Adi", "Fiyat", "Kategori"])
+
+    return df_trans, df_basket, df_catalog, snapshot_date
 
 # ======================================
 # 3) Yükleme + Doğrulama + Temizleme
 # ======================================
 @st.cache_data
-def load_data(trans_file, basket_file):
-    try:
-        if trans_file is not None:
-            df_trans = pd.read_csv(trans_file)
-        else:
-            df_trans, df_basket_demo, snapshot_demo = build_demo_data()
-    except Exception as e:
-        st.error(f"İşlem dosyası okunurken hata: {e}")
-        return None, None, None
+def load_data(trans_file, basket_file, catalog_file):
 
-    if trans_file is None:
-        df_basket = df_basket_demo
-        snapshot_date = snapshot_demo
-    else:
+    # --- YENİ "YA HEP YA HİÇ" YÜKLEME MANTIĞI ---
+    # 1. Durum: TÜM dosyalar yüklendi (dinamik analiz)
+    if trans_file and basket_file and catalog_file:
+        st.sidebar.success("Tüm dosyalar yüklendi! Analiz güncelleniyor...")
         try:
-            if basket_file is not None:
-                df_basket = pd.read_csv(basket_file)
-            else:
-                _, df_basket, _ = build_demo_data()
+            df_trans = pd.read_csv(trans_file)
+            df_basket = pd.read_csv(basket_file)
+            df_catalog = pd.read_csv(catalog_file)
             snapshot_date = pd.to_datetime(df_trans["Islem_Tarihi"], errors="coerce").max() + pd.Timedelta(days=1)
         except Exception as e:
-            st.error(f"Sepet dosyası okunurken hata: {e}")
-            return None, None, None
+            st.error(f"Dosyalar okunurken hata: {e}")
+            return None, None, None, None
+
+    # 2. Durum: HİÇBİR dosya yüklenmedi (statik demo)
+    elif not trans_file and not basket_file and not catalog_file:
+        df_trans, df_basket, df_catalog, snapshot_date = build_demo_data()
+
+    # 3. Durum: EKSİK dosya yüklendi (hatayı önle)
+    else:
+        st.sidebar.warning("Lütfen 3 dosyayı da (İşlem, Sepet, Katalog) yükleyin. Şimdilik demo verisi gösteriliyor.")
+        df_trans, df_basket, df_catalog, snapshot_date = build_demo_data()
+    # --- YÜKLEME MANTIĞI BİTTİ ---
 
     # Temizlik
-    req_cols_tx = {"Musteri_ID","Islem_ID","Islem_Tarihi","Islem_Tutari"}
-    if not req_cols_tx.issubset(set(df_trans.columns)):
-        st.error(f"İşlem verisi sütunları eksik. Gerekli: {req_cols_tx}")
-        return None, None, None
-    df_trans["Islem_Tarihi"] = pd.to_datetime(df_trans["Islem_Tarihi"], errors="coerce")
-    df_trans["Islem_Tutari"] = pd.to_numeric(df_trans["Islem_Tutari"], errors="coerce")
-    df_trans = df_trans.dropna(subset=["Musteri_ID","Islem_ID","Islem_Tarihi","Islem_Tutari"])
+    try:
+        req_cols_tx = {"Musteri_ID","Islem_ID","Islem_Tarihi","Islem_Tutari"}
+        if not req_cols_tx.issubset(set(df_trans.columns)):
+            st.error(f"İşlem verisi sütunları eksik. Gerekli: {req_cols_tx}")
+            return None, None, None, None
+        df_trans["Islem_Tarihi"] = pd.to_datetime(df_trans["Islem_Tarihi"], errors="coerce")
+        df_trans["Islem_Tutari"] = pd.to_numeric(df_trans["Islem_Tutari"], errors="coerce")
+        df_trans = df_trans.dropna(subset=["Musteri_ID","Islem_ID","Islem_Tarihi","Islem_Tutari"])
 
-    req_cols_bk = {"Islem_ID","Urun_Adi"}
-    if not req_cols_bk.issubset(set(df_basket.columns)):
-        st.error(f"Sepet verisi sütunları eksik. Gerekli: {req_cols_bk}")
-        return None, None, None
-    df_basket = df_basket.dropna(subset=["Islem_ID","Urun_Adi"])
+        req_cols_bk = {"Islem_ID","Urun_Adi"}
+        if not req_cols_bk.issubset(set(df_basket.columns)):
+            st.error(f"Sepet verisi sütunları eksik. Gerekli: {req_cols_bk}")
+            return None, None, None, None
+        df_basket = df_basket.dropna(subset=["Islem_ID","Urun_Adi"])
 
-    return df_trans, df_basket, snapshot_date
+        req_cols_cat = {"Urun_Adi", "Fiyat", "Kategori"}
+        if not req_cols_cat.issubset(set(df_catalog.columns)):
+            st.error(f"Katalog verisi sütunları eksik. Gerekli: {req_cols_cat}")
+            return None, None, None, None
+        df_catalog["Fiyat"] = pd.to_numeric(df_catalog["Fiyat"], errors="coerce")
+        df_catalog = df_catalog.dropna(subset=["Urun_Adi", "Fiyat", "Kategori"])
+
+        return df_trans, df_basket, df_catalog, snapshot_date
+
+    except Exception as e:
+        st.error(f"Veri temizleme sırasında hata: {e}")
+        return None, None, None, None
 
 # -------------------------------
-df_trans, df_basket, snapshot_date = load_data(uploaded_trans_file, uploaded_basket_file)
+df_trans, df_basket, df_catalog, snapshot_date = load_data(uploaded_trans_file, uploaded_basket_file, uploaded_catalog_file)
 
 # ======================================
 # 4) Yardımcı Hesaplamalar (Cache'li)
@@ -145,8 +172,8 @@ def create_customer_item_map(df_trans, df_basket):
 @st.cache_data
 def calculate_rfm(df, snapshot_date):
     if df["Musteri_ID"].nunique() < 5:
-        st.sidebar.warning("RFM için yetersiz veri (en az 5 farklı müşteri gerekir).")
-        return pd.DataFrame(columns=["Segment","RF_Skoru", "Frequency_Value", "Monetary_Value"])
+         st.sidebar.warning("RFM için yetersiz veri (en az 5 farklı müşteri gerekir).")
+         return pd.DataFrame(columns=["Segment","RF_Skoru", "Frequency_Value", "Monetary_Value"])
 
     rfm = df.groupby("Musteri_ID").agg(
         Recency_Value = ("Islem_Tarihi", lambda x: (snapshot_date - x.max()).days),
@@ -175,7 +202,6 @@ def calculate_rfm(df, snapshot_date):
     rfm["Segment"] = rfm["RF_Skoru"].replace(segment_map, regex=True)
     rfm["Segment"] = rfm["Segment"].apply(lambda x: x if x in set(segment_map.values()) else "Diğer")
 
-    # M021 hatasını (LTV=0) çözmek için Frequency ve Monetary'yi de döndür
     return rfm.set_index("Musteri_ID")[["Segment","RF_Skoru", "Frequency_Value", "Monetary_Value"]]
 
 @st.cache_data
@@ -233,11 +259,10 @@ def calculate_ltv(df_trans, snapshot_date):
         ltv_f["frequency"], ltv_f["monetary_value"]
     )
 
-    # --- DÜZELTME: 'monetary_Value' (büyük V) hatası düzeltildi ---
     ltv_f["6_aylik_LTV_tahmini"] = ggf.customer_lifetime_value(
         bgf,
         ltv_f["frequency"], ltv_f["recency"], ltv_f["T"],
-        ltv_f["monetary_value"], # <--- Hata buradaydı, 'v' küçültüldü
+        ltv_f["monetary_value"], 
         time=180, freq="D", discount_rate=0.01
     )
     return ltv_f
@@ -245,7 +270,7 @@ def calculate_ltv(df_trans, snapshot_date):
 # ======================================
 # 5) Ana Akış
 # ======================================
-if df_trans is None or df_basket is None:
+if df_trans is None or df_basket is None or df_catalog is None:
     st.error("Veri yüklenirken bir hata oluştu. Lütfen geçerli CSV dosyaları yükleyin veya sayfayı yenileyin.")
     st.stop()
 
@@ -255,30 +280,21 @@ rfm_data = calculate_rfm(df_trans, snapshot_date)
 rules_data = get_association_rules(df_basket)
 ltv_data = calculate_ltv(df_trans, snapshot_date)
 
-# --- DÜZELTME: M021 hatasını (LTV=0) düzelten birleştirme mantığı ---
-
-# 1. RFM raporu ana rapordur (tüm müşterileri içerir)
+# M021 hatasını (LTV=0) düzelten birleştirme mantığı
 final_report = rfm_data.copy()
-
-# 2. LTV verisini (sadece tekrarlayanları içerir) 'left join' ile ekle
 if not ltv_data.empty:
     final_report = final_report.join(ltv_data, how="left")
-
-# 3. Müşteri-Ürün haritasını 'left join' ile ekle
 if not customer_item_map.empty:
     final_report = final_report.join(customer_item_map, how="left")
 
-# 4. 'monetary_value' (Geçmiş Toplam Harcama) sütununu RFM'den alıp ekle
-if "Monetary_Value" in rfm_data.columns:
+if not rfm_data.empty and "Monetary_Value" in rfm_data.columns:
     final_report["gecmis_toplam_harcama"] = rfm_data["Monetary_Value"]
     if "tahmini_sepet_tutari" in final_report.columns and "Frequency_Value" in rfm_data.columns:
-        # 'tahmini_sepet_tutari' sütununun NaN olduğu yerleri doldur
         needs_fallback = (final_report["tahmini_sepet_tutari"].isna() | (final_report["tahmini_sepet_tutari"] == 0)) & (rfm_data["Frequency_Value"] > 0)
         final_report.loc[needs_fallback, "tahmini_sepet_tutari"] = (
             final_report.loc[needs_fallback, "gecmis_toplam_harcama"] / rfm_data.loc[needs_fallback, "Frequency_Value"]
         )
-
-# 5. Kalan NaN'ları güvenli bir şekilde doldur
+# NaN temizlikleri
 numeric_cols = [
     "6_aylik_LTV_tahmini","tahmini_sepet_tutari","churn_riski",
     "aktif_olma_olasiligi","30_gunluk_beklenen_alim","tahmini_ziyaret_sikligi_gun"
@@ -324,48 +340,60 @@ if "Segment" in final_report.columns and not final_report["Segment"].isnull().al
         align="center", baseline="middle", fontSize=20, fontWeight="bold", color="white"
     ).encode(text="label")
     st.altair_chart(pie + text + text_total, use_container_width=True)
-else:
-    st.warning("Segment grafiği için RFM verisi bulunamadı.")
 
 st.divider()
 
-# =================================================================
-# 7) Genel Bakış – Müşteri Segment Raporu (İSTEĞİNİZE GÖRE DÜZENLENDİ)
-# =================================================================
+# ===========================================
+# 7) Genel Bakış – Müşteri Segment Raporu
+# ===========================================
 st.header("Genel Bakış: Müşteri Segment Raporu")
 st.write("Tüm müşterilerin segmentasyonu ve anahtar performans metrikleri.")
 
-if "6_aylik_LTV_tahmini" in final_report.columns:
-    # Yeni Aylık LTV sütununu ekle
-    final_report["aylik_LTV"] = final_report["6_aylik_LTV_tahmini"] / 6
+disp = final_report.copy()
 
-    # Gösterim için bir kopya oluştur
-    display_report = final_report.copy()
-
-    # Gerekli sütunları formatla
-    display_report["Ortalama Aylık LTV"] = display_report["aylik_LTV"].map('{:,.2f} TL'.format)
-    display_report["Ortalama Sepet Tutarı"] = display_report["tahmini_sepet_tutari"].map('{:,.2f} TL'.format)
-    display_report["Ortalama Ziyaret Sıklığı"] = display_report["tahmini_ziyaret_sikligi_gun"].apply(
+# İnsan-okur dostu metin sütunları
+if "6_aylik_LTV_tahmini" in disp.columns:
+    disp["Ortalama Aylık LTV"] = (disp["6_aylik_LTV_tahmini"] / 6)
+if "tahmini_sepet_tutari" in disp.columns:
+    disp["Ortalama Sepet Tutarı"] = disp["tahmini_sepet_tutari"]
+if "tahmini_ziyaret_sikligi_gun" in disp.columns:
+    disp["Ortalama Ziyaret Sıklığı"] = disp["tahmini_ziyaret_sikligi_gun"].apply(
         lambda x: f"{x:.0f} günde bir" if x and x > 0 else "N/A (Tek Ziyaret)"
     )
-    display_report["Müşteri Segmenti"] = display_report["Segment"]
-
-    # Gösterilecek sütunları seç (yeni isimlerle)
-    display_cols = [
-        "Müşteri Segmenti",
-        "Ortalama Aylık LTV",
-        "Ortalama Sepet Tutarı",
-        "Ortalama Ziyaret Sıklığı"
-    ]
-
-    # Sıralamayı 'aylik_LTV' (orijinal sayısal sütun) üzerinden yap
-    st.dataframe(
-        display_report.sort_values(by="aylik_LTV", ascending=False)[display_cols],
-        use_container_width=True
-    )
 else:
-    st.dataframe(final_report[["Segment"]])
-# --- GÜNCELLEME BİTTİ ---
+    disp["Ortalama Ziyaret Sıklığı"] = "N/A"
+if "churn_riski" in disp.columns:
+    disp["Churn Riski"] = disp["churn_riski"].apply(lambda x: f"{x:.1%}")
+else:
+    disp["Churn Riski"] = "N/A"
+disp["Müşteri Segmenti"] = disp["Segment"]
+
+show_cols = [
+    "Müşteri Segmenti",
+    "Ortalama Aylık LTV",
+    "Ortalama Sepet Tutarı",
+    "Ortalama Ziyaret Sıklığı",
+    "Churn Riski"
+]
+existing_cols = [c for c in show_cols if c in disp.columns]
+
+# KeyError hatasını düzelten sıralama mantığı
+sort_by_original_col = "6_aylik_LTV_tahmini"
+if sort_by_original_col not in disp.columns:
+     sort_by_original_col = "Segment" # Fallback
+
+disp_sorted = disp.sort_values(by=sort_by_original_col, ascending=False)
+
+# Gösterim için formatla
+if "Ortalama Aylık LTV" in disp_sorted.columns:
+    disp_sorted["Ortalama Aylık LTV"] = disp_sorted["Ortalama Aylık LTV"].map('{:,.2f} TL'.format)
+if "Ortalama Sepet Tutarı" in disp_sorted.columns:
+    disp_sorted["Ortalama Sepet Tutarı"] = disp_sorted["Ortalama Sepet Tutarı"].map('{:,.2f} TL'.format)
+
+st.dataframe(
+    disp_sorted[existing_cols],
+    use_container_width=True
+)
 
 st.divider()
 
@@ -398,7 +426,7 @@ else:
         siklik_gun = float(customer_data.get("tahmini_ziyaret_sikligi_gun", 0))
         col5.metric("Tahmini Sonraki Ziyaret", f"Yaklaşık {siklik_gun:.0f} günde bir" if siklik_gun > 0 else "Veri Yetersiz (Tek Ziyaret)")
 
-        # ------- Öneri Motoru -------
+        # ------- Öneri Motoru (Ek Gelir + Kaynak) -------
         st.subheader(f"{selected_customer} İçin Kişiselleştirilmiş Öneriler")
         if rules_data.empty:
             st.warning("Gösterilecek sepet kuralı bulunamadı.")
@@ -411,7 +439,6 @@ else:
                 st.warning(f"{selected_customer} için geçmiş ürün bilgisi bulunamadı (frequency=0 olabilir veya sepet verisi eksik).")
             else:
                 def filter_rules(antecedents):
-                    # antecedents: frozenset
                     return any(p in antecedents for p in customer_products)
 
                 try:
@@ -429,21 +456,37 @@ else:
                         "- **Kural Gücü (Lift):** Birlikteliğin rastgele olasılığa göre kaç kat güçlü olduğu ( > 1 anlamlıdır)."
                     )
                     display_rules = dynamic_rules.head(5).copy()
-                    display_rules["confidence"] = pd.to_numeric(display_rules["confidence"], errors="coerce").map("{:,.1%}".format)
-                    display_rules["antecedents"] = display_rules["antecedents"].apply(lambda a: ", ".join(list(a)))
-                    display_rules["consequents"] = display_rules["consequents"].apply(lambda a: ", ".join(list(a)))
-                    display_rules = display_rules.rename(columns={
-                        "antecedents": "Sepetteki Ürün (Tetikleyici)",
-                        "consequents": "Önerilen Ürün (Sonuç)",
-                        "confidence" : "Güven Oranı (İhtimal)",
-                        "lift"       : "Kural Gücü (Lift)"
-                    })
+
+                    # --- YENİ SÜTUNLARI EKLE ---
+                    display_rules["Önerilen Ürün (Sonuç)"] = display_rules["consequents"].apply(lambda a: list(a)[0] if a else None)
+
+                    katalog_map = df_catalog.set_index("Urun_Adi")
+                    display_rules["Beklenen Ek Gelir"] = display_rules["Önerilen Ürün (Sonuç)"].map(katalog_map["Fiyat"]).fillna(0)
+                    display_rules["Kategori"] = display_rules["Önerilen Ürün (Sonuç)"].map(katalog_map["Kategori"]).fillna("Genel")
+
+                    def get_kaynak(kategori):
+                        if kategori in ["Hizmet", "Aksesuar"]:
+                            return "Mobil Uygulama"
+                        elif kategori == "Market":
+                            return "POS (Kasiyer)"
+                        else:
+                            return "Genel"
+                    display_rules["Önerilen Kaynak"] = display_rules["Kategori"].apply(get_kaynak)
+                    # --- YENİ SÜTUNLAR BİTTİ ---
+
+                    display_rules["Güven Oranı (İhtimal)"] = pd.to_numeric(display_rules["confidence"], errors="coerce").map("{:,.1%}".format)
+                    display_rules["Sepetteki Ürün (Tetikleyici)"] = display_rules["antecedents"].apply(lambda a: ", ".join(list(a)))
+                    display_rules["Kural Gücü (Lift)"] = display_rules["lift"]
+                    display_rules["Beklenen Ek Gelir"] = display_rules["Beklenen Ek Gelir"].map('{:,.2f} TL'.format)
+
                     st.dataframe(
                         display_rules[[
                             "Sepetteki Ürün (Tetikleyici)",
                             "Önerilen Ürün (Sonuç)",
                             "Güven Oranı (İhtimal)",
-                            "Kural Gücü (Lift)"
+                            "Kural Gücü (Lift)",
+                            "Beklenen Ek Gelir", 
+                            "Önerilen Kaynak"
                         ]],
                         use_container_width=True
                     )
@@ -463,3 +506,7 @@ with c1:
 with c2:
     st.write("Fiş İçerikleri (Sepet Analizi)")
     st.dataframe(df_basket, use_container_width=True)
+
+with st.expander("Gömülü Ürün Fiyat Kataloğunu Gör"):
+    st.write("Bu, 'Beklenen Ek Gelir' ve 'Önerilen Kaynak' sütunlarını doldurmak için kullanılan varsayımsal katalogdur.")
+    st.dataframe(df_catalog, use_container_width=True)
