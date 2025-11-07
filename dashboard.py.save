@@ -1,0 +1,203 @@
+
+
+import streamlit as st
+import pandas as pd
+import datetime as dt
+from lifetimes import BetaGeoFitter, GammaGammaFitter
+from lifetimes.utils import summary_data_from_transaction_data
+from mlxtend.frequent_patterns import apriori, association_rules
+
+# --- Ayarlar: Streamlit Dashboard ---
+st.set_page_config(layout="wide", page_title="Opet AI Öneri Sistemi (PoC)")
+st.title("Opet AI Tabanlı Öneri Sistemi (Proof of Concept)")
+st.write("Bu dashboard, 4 farklı AI modelinin (RFM, Sepet Analizi, Churn, LTV) sonuçlarını birleştirir.")
+
+# --- 1. VERİ YÜKLEME (Tüm modeller için tek bir yer) ---
+# Bu sahte verileri, 4 script'teki verilerin birleşimi olarak kullanıyoruz.
+@st.cache_data # Streamlit'in veriyi hafızada tutması için
+def load_data():
+    # RFM, Churn ve LTV için işlem verisi
+    transaction_data = {
+        'Musteri_ID': [
+            'M001', 'M002', 'M001', 'M003', 'M002', 'M001', 'M004', 'M005', 'M003', 'M001',
+            'M002', 'M005', 'M004', 'M001', 'M002', 'M003', 'M006', 'M007', 'M006', 'M007',
+            'M001', 'M002', 'M003', 'M004', 'M005', 'M006', 'M007', 'M001', 'M002', 'M003'
+        ],
+        'Islem_Tarihi': [
+            '2025-01-10', '2025-01-12', '2025-02-15', '2025-02-20', '2025-03-05', '2025-03-10',
+            '2025-04-01', '2025-04-10', '2025-05-05', '2025-05-15', '2025-06-10', '2025-06-12',
+            '2025-07-01', '2025-07-05', '2025-07-08', '2025-07-10', '2025-07-11', '2025-07-12',
+            '2025-07-13', '2025-07-14', '2025-08-01', '2025-08-05', '2025-08-10', '2025-08-15',
+            '2025-08-20', '2025-08-25', '2025-08-30', '2025-09-01', '2025-09-03', '2025-09-05'
+        ],
+        'Islem_Tutari': [
+            800, 650, 700, 500, 600, 850, 900, 450, 550, 820,
+            630, 480, 950, 810, 610, 560, 1200, 300, 1100, 350,
+            830, 660, 520, 910, 460, 1250, 320, 805, 615, 555
+        ]
+    }
+    df_trans = pd.DataFrame(transaction_data)
+    df_trans['Islem_Tarihi'] = pd.to_datetime(df_trans['Islem_Tarihi'])
+    df_trans['Islem_Tutari'] = pd.to_numeric(df_trans['Islem_Tutari'])
+
+    # Sepet Analizi için fiş verisi
+    basket_data = {
+        'Islem_ID': [
+            'T001', 'T001', 'T001', 'T002', 'T002', 'T002', 'T002', 'T003', 'T003',
+            'T004', 'T004', 'T004', 'T005', 'T005', 'T005', 'T006', 'T006', 'T006', 'T006',
+            'T007', 'T007', 'T008', 'T008', 'T008'
+        ],
+        'Urun_Adi': [
+            'Motorin', 'Kahve', 'Sandviç', 'Benzin', 'Cam Suyu', 'Araç Kokusu', 'Cips',
+            'Motorin', 'Kahve', 'Motorin', 'Cam Suyu', 'Araç Yıkama', 'Benzin', 'Kahve', 'Sandviç',
+            'Motorin', 'Kahve', 'Cam Suyu', 'Araç Yıkama', 'LPG', 'Su', 'Motorin', 'Sandviç', 'Cips'
+        ]
+    }
+    df_basket = pd.DataFrame(basket_data)
+
+    return df_trans, df_basket
+
+df_trans, df_basket = load_data()
+snapshot_date = pd.to_datetime('2025-09-06') # Analiz tarihi (tüm modeller için)
+
+# --- 2. MODELLERİ ÇALIŞTIRMA (Fonksiyonlar içinde) ---
+
+# Model 1: RFM Segmentasyonu
+@st.cache_data
+def calculate_rfm(df):
+    rfm = df.groupby('Musteri_ID').agg(
+        Recency_Value=('Islem_Tarihi', lambda x: (snapshot_date - x.max()).days),
+        Frequency_Value=('Islem_Tarihi', 'count'),
+        Monetary_Value=('Islem_Tutari', 'sum')
+    ).reset_index()
+
+    rfm['R_Score'] = pd.qcut(rfm['Recency_Value'], 5, labels=[5, 4, 3, 2, 1], duplicates='drop').astype(int)
+    rfm['F_Score'] = pd.qcut(rfm['Frequency_Value'].rank(method='first'), 5, labels=[1, 2, 3, 4, 5], duplicates='drop').astype(int)
+
+    rfm['RF_Skoru'] = rfm['R_Score'].astype(str) + rfm['F_Score'].astype(str)
+    segment_map = {
+        r'[1-2][1-2]': 'Uykudakiler', r'[1-2][3-4]': 'Risk Altındakiler', r'[1-2]5': 'Kaybedemeyiz',
+        r'3[1-2]': 'Hakkımızda Düşünenler', r'33': 'İlgili', r'[3-4][4-5]': 'Sadık Müşteriler',
+        r'[4-5][1-2]': 'Yeni Müşteriler', r'[4-5][3-5]': 'Şampiyonlar'
+    }
+    rfm['Segment'] = rfm['RF_Skoru'].replace(segment_map, regex=True)
+    rfm['Segment'] = rfm['Segment'].apply(lambda x: x if x in segment_map.values() else 'Diğer')
+    return rfm.set_index('Musteri_ID')
+
+# Model 2: Sepet Analizi Kuralları
+@st.cache_data
+def get_association_rules(df):
+    basket_df = df.groupby(['Islem_ID', 'Urun_Adi']).size().unstack(fill_value=0)
+    basket_encoded = basket_df.applymap(lambda x: 1 if x >= 1 else 0)
+    frequent_itemsets = apriori(basket_encoded, min_support=0.2, use_colnames=True)
+    rules = association_rules(frequent_itemsets, metric="lift", min_threshold=1)
+    rules = rules.sort_values(by=['lift', 'confidence'], ascending=[False, False])
+    rules['antecedents'] = rules['antecedents'].apply(lambda a: ', '.join(list(a)))
+    rules['consequents'] = rules['consequents'].apply(lambda a: ', '.join(list(a)))
+    return rules
+
+# Model 3 & 4: Churn (BG/NBD) ve LTV (Gamma-Gamma)
+@st.cache_data
+def calculate_ltv(df):
+    ltv_data = summary_data_from_transaction_data(
+        df,
+        customer_id_col='Musteri_ID', datetime_col='Islem_Tarihi',
+        monetary_value_col='Islem_Tutari', observation_period_end=snapshot_date, freq='D'
+    )
+    ltv_data_filtered = ltv_data[(ltv_data['frequency'] > 0) & (ltv_data['monetary_value'] > 0)]
+
+    # BG/NBD Modeli (Sıklık ve Churn)
+    bgf = BetaGeoFitter(penalizer_coef=0.01)
+    bgf.fit(ltv_data_filtered['frequency'], ltv_data_filtered['recency'], ltv_data_filtered['T'])
+
+    # Churn Tahmini
+    ltv_data_filtered['aktif_olma_olasiligi'] = bgf.conditional_probability_alive(
+        ltv_data_filtered['frequency'], ltv_data_filtered['recency'], ltv_data_filtered['T']
+    )
+    # Sıklık Tahmini
+    ltv_data_filtered['30_gunluk_beklenen_alim'] = bgf.conditional_expected_number_of_purchases_up_to_time(
+        30, ltv_data_filtered['frequency'], ltv_data_filtered['recency'], ltv_data_filtered['T']
+    )
+
+    # Gamma-Gamma Modeli (Sepet Tutarı ve LTV)
+    ggf = GammaGammaFitter(penalizer_coef=0.01)
+    ggf.fit(ltv_data_filtered['frequency'], ltv_data_filtered['monetary_value'])
+
+    # Ortalama Sepet Tutarı Tahmini
+    ltv_data_filtered['tahmini_sepet_tutari'] = ggf.conditional_expected_average_profit(
+        ltv_data_filtered['frequency'], ltv_data_filtered['monetary_value']
+    )
+
+    # 6 Aylık (180 gün) LTV Tahmini
+    ltv_data_filtered['6_aylik_LTV_tahmini'] = ggf.customer_lifetime_value(
+        bgf, ltv_data_filtered['frequency'], ltv_data_filtered['recency'], ltv_data_filtered['T'],
+        ltv_data_filtered['monetary_value'], time=180, freq='D', discount_rate=0.01
+    )
+    return ltv_data_filtered
+
+# Tüm modelleri çalıştır ve sonuçları birleştir
+rfm_data = calculate_rfm(df_trans)
+rules_data = get_association_rules(df_basket)
+ltv_data = calculate_ltv(df_trans)
+
+# Tüm veriyi tek bir 'final_report' DataFrame'inde toplayalım
+final_report = rfm_data.join(ltv_data, how="left")
+
+# --- 3. DASHBOARD ARAYÜZÜ ---
+
+st.header("Genel Bakış: Tüm Müşterilerin LTV Tahmini")
+st.write("Müşteriler, gelecek 6 ayda beklenen parasal değerlerine (LTV) göre sıralanmıştır.")
+
+# LTV Raporunu (Adım 4) göster
+st.dataframe(
+    final_report[['Segment', '6_aylik_LTV_tahmini', 'tahmini_sepet_tutari']]
+    .sort_values(by='6_aylik_LTV_tahmini', ascending=False)
+    .applymap(lambda x: f"{x:,.2f} TL" if isinstance(x, (int, float)) else x) # Formatlama
+)
+
+st.divider()
+
+# --- Kişisel Müşteri Raporu ---
+st.header("Kişisel Müşteri Raporu (360° Bakış)")
+
+# Müşteri Seçim Kutusu
+selected_customer = st.selectbox(
+    'Analiz etmek için bir müşteri seçin:',
+    final_report.index.unique().sort_values()
+)
+
+if selected_customer:
+    customer_data = final_report.loc[selected_customer]
+
+    st.subheader(f"Müşteri Profili: {selected_customer}")
+
+    # 3'lü metrik kutusu
+    col1, col2, col3 = st.columns(3)
+    col1.metric("RFM Segmenti", customer_data['Segment'])
+    col2.metric("Aktif Olma Olasılığı (Churn Riski)", f"{customer_data['aktif_olma_olasiligi']:.2%}")
+    col3.metric("6 Aylık Beklenen LTV", f"{customer_data['6_aylik_LTV_tahmini']:.2f} TL")
+
+    # 2'li metrik kutusu
+    col4, col5 = st.columns(2)
+    col4.metric("Tahmini Ortalama Sepet Tutarı", f"{customer_data['tahmini_sepet_tutari']:.2f} TL")
+    col5.metric("Beklenen Alım Sıklığı (30 gün)", f"{customer_data['30_gunluk_beklenen_alim']:.2f} kez")
+
+    # Öneri Motoru
+    st.subheader("Bu Müşteriye Ne Önermeliyiz?")
+    st.write("Geçmiş sepet analizine (Adım 2) dayalı en güçlü öneri kuralları:")
+
+    # Kuralları göster (Bu PoC'de genel kuralları gösteriyoruz, 
+    # normalde müşterinin kendi sepetine göre filtrelenir)
+    st.dataframe(
+        rules_data[['antecedents', 'consequents', 'confidence', 'lift']]
+        .head(5) # En güçlü 5 kuralı göster
+    )
+
+st.divider()
+st.subheader("Ham Veri Tabloları")
+
+c1, c2 = st.columns(2)
+c1.write("RFM & LTV Verisi (Tüm Müşteriler)")
+c1.dataframe(final_report)
+c2.write("Sepet Analizi Kuralları (Genel)")
+c2.dataframe(rules_data)
